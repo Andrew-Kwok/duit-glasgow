@@ -1,0 +1,2 @@
+INSERT INTO currency (code) VALUES ('JPY')
+ON CONFLICT (code) DO NOTHING;
