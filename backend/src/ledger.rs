@@ -404,7 +404,6 @@ fn equal_rates(count: usize) -> Result<Vec<BigDecimal>, ApiError> {
     if !(1..=SHARE_UNITS).contains(&count) {
         return Err(ApiError::Invalid("Choose participants for each line item"));
     }
-    // Allocate any residual share units in the request order so the stored rates sum to one.
     let base = SHARE_UNITS / count;
     let remainder = SHARE_UNITS % count;
     Ok((0..count)
