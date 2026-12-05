@@ -13,6 +13,7 @@ pub(crate) enum ApiError {
     NotFound,
     Archived,
     TooManyAttempts,
+    LoginBusy,
     Internal,
 }
 
@@ -30,6 +31,10 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "Group not found"),
             Self::Archived => (StatusCode::CONFLICT, "Archived groups are read-only"),
             Self::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "Try again in a few minutes"),
+            Self::LoginBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Try signing in again shortly",
+            ),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Request failed"),
         };
         (status, Json(ErrorBody { error })).into_response()

@@ -4,7 +4,7 @@ Axum serves the ledger API. PostgreSQL stores the ledger data. Axum checks passw
 
 ## Run locally
 
-Set `DATABASE_URL` to a development database. Use an empty database or a database with the existing SQLx migration history. Use a database role with write access.
+Set `DATABASE_URL` to a development database. Use an empty database or a database with the existing SQLx migration history in `public`. Use a database role with write access.
 
 Run these commands from the repository root.
 
@@ -19,11 +19,19 @@ The password commands ask for passwords without showing them on the screen. Use 
 
 Use 3 to 64 characters for a username. Start with an ASCII letter or digit. Use only ASCII letters, digits, periods, underscores, and hyphens.
 
-Axum listens on `127.0.0.1:8080` by default. Set `BIND_ADDR` to listen on a different address in the private network.
+Axum listens on `127.0.0.1:8080` by default. Set `BIND_ADDR` to change the port or to use another loopback address.
+
+## Remote access
+
+Run an HTTPS reverse proxy on the same host as Axum. Forward requests to the loopback address and port in `BIND_ADDR`. Use the HTTPS URL for API requests.
+
+Set `TRUST_LOCAL_PROXY=1` for this deployment. Configure the proxy to replace `X-Real-IP` with the IP address of the client connection. Enable this setting only on a host where you trust programs that can reach the Axum port.
 
 ## Sign in and sign out
 
 Send `username` and `password` as JSON to `POST /api/auth/login`. The response contains the session token, role, and expiration time.
+
+The sign-in limit applies to each client IP and account pair. Clients that share an IP also share this limit. Repeated failures across clients delay failed responses for that account.
 
 Use the `Authorization: Bearer <token>` header for authenticated requests. Call `POST /api/auth/logout` to revoke the token.
 
@@ -57,7 +65,7 @@ For each item, send these fields.
 | `tax_rate` | Optional tax rate in percent as a decimal string |
 | `participant_ids` | List of distinct participant IDs |
 
-Axum splits each item equally among its selected participants. The response contains the expense `id` and the `total_amount` as a decimal string.
+Axum rounds each line total to the currency's minor unit. It divides that total among the selected participants. It assigns each leftover minor unit to the next participant in `participant_ids` order. The response contains the expense `id` and the `total_amount` as a decimal string.
 
 ### Transfers
 

@@ -1,15 +1,17 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
+    extract::connect_info::MockConnectInfo,
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::postgres::PgConnectOptions;
+use std::net::{IpAddr, SocketAddr};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AppState, MIGRATOR, router};
-use crate::auth::{Role, Username, set_password};
+use super::{AppState, MIGRATOR, connect_pool, parse_bind_address, router};
+use crate::auth::{Role, Username, client_ip, set_password};
 
 const PASSWORD: &str = "test ledger credentials";
 
@@ -19,6 +21,33 @@ fn usernames_require_a_short_ascii_identifier() {
     for username in ["", "a", ".admin", "bad name", "名前"] {
         assert!(Username::parse(username).is_err(), "accepted {username:?}");
     }
+}
+
+#[test]
+fn accepts_only_loopback_listeners() {
+    for address in ["127.0.0.1:8080", "[::1]:8080"] {
+        assert!(parse_bind_address(address).is_ok(), "rejected {address}");
+    }
+    for address in ["0.0.0.0:8080", "[::]:8080", "192.168.1.2:8080"] {
+        assert!(parse_bind_address(address).is_err(), "accepted {address}");
+    }
+}
+
+#[test]
+fn trusts_client_ip_only_from_an_enabled_local_proxy() {
+    let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let remote: SocketAddr = "192.0.2.1:8080".parse().unwrap();
+    let forwarded: IpAddr = "192.0.2.2".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.2"));
+    assert_eq!(client_ip(local, &headers, true), forwarded);
+    assert_eq!(client_ip(local, &headers, false), local.ip());
+    assert_eq!(client_ip(remote, &headers, true), remote.ip());
+    headers.insert(
+        "x-real-ip",
+        HeaderValue::from_static("192.0.2.2, 192.0.2.3"),
+    );
+    assert_eq!(client_ip(local, &headers, true), local.ip());
 }
 
 async fn request(
@@ -89,12 +118,88 @@ async fn sign_in(app: &Router, username: &str, password: &str) -> Value {
     body
 }
 
+async fn verify_equal_splits(app: &Router, base: &str, admin: &str, payer: &str) {
+    let mut participants = Vec::new();
+    for name in ["Akira", "Haru", "Yuki"] {
+        let participant = created(
+            app,
+            &format!("{base}/participants"),
+            admin,
+            json!({"name": name}),
+        )
+        .await;
+        participants.push(field(&participant, "id").to_owned());
+    }
+
+    let expenses = format!("{base}/expenses");
+    let balances = format!("{base}/balances");
+    let item = |price| json!({"name":"Dinner", "quantity":1, "price":price, "participant_ids":participants});
+    let yen = created(
+        app,
+        &expenses,
+        admin,
+        json!({
+            "name":"Dinner", "date":"2026-12-04", "currency":"JPY", "paid_by":payer,
+            "items":[item("300000000"), item("1")]
+        }),
+    )
+    .await;
+    assert_eq!(yen["total_amount"], "300000001.00000000");
+    let cents = created(
+        app,
+        &expenses,
+        admin,
+        json!({
+            "name":"Dinner", "date":"2026-12-04", "currency":"CAD", "paid_by":payer,
+            "items":[item("0.005")]
+        }),
+    )
+    .await;
+    assert_eq!(cents["total_amount"], "0.01000000");
+
+    let (status, body) = request(app, Method::GET, &balances, Some(admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let balances = body["balances"].as_array().unwrap();
+    let balance = |participant: &str, currency: &str| {
+        let row = balances
+            .iter()
+            .find(|row| row["participant_id"] == participant && row["currency"] == currency)
+            .unwrap();
+        field(row, "balance")
+    };
+    assert_eq!(balance(payer, "JPY"), "300000001.00000000");
+    assert_eq!(balance(&participants[0], "JPY"), "-100000001.00000000");
+    assert_eq!(balance(&participants[1], "JPY"), "-100000000.00000000");
+    assert_eq!(balance(&participants[2], "JPY"), "-100000000.00000000");
+    assert_eq!(balance(payer, "CAD"), "0.01000000");
+    assert_eq!(balance(&participants[0], "CAD"), "-0.01000000");
+    assert_eq!(balance(&participants[1], "CAD"), "0.00000000");
+    assert_eq!(balance(&participants[2], "CAD"), "0.00000000");
+}
+
+async fn exhaust_login_limit(app: &Router, username: &str) {
+    let login = || json!({"username":username, "password":"incorrect password"});
+    for _ in 0..5 {
+        assert_eq!(
+            post(app, "/api/auth/login", None, login()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        post(app, "/api/auth/login", None, login()).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires an empty, disposable TEST_DATABASE_URL"]
 async fn split_expense_and_repayment_through_the_api() {
     let database_url =
         std::env::var("TEST_DATABASE_URL").expect("set a disposable TEST_DATABASE_URL");
-    let pool = PgPool::connect(&database_url).await.unwrap();
+    let options: PgConnectOptions = database_url.parse().unwrap();
+    let pool = connect_pool(options.options([("search_path", "pg_catalog")]))
+        .await
+        .unwrap();
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&pool)
         .await
@@ -114,7 +219,11 @@ async fn split_expense_and_repayment_through_the_api() {
     set_password(&pool, Role::User, &shared_name, PASSWORD.into())
         .await
         .unwrap();
-    let app = router(AppState::new(pool.clone()).unwrap());
+    let router = router(AppState::new(pool.clone(), false).unwrap());
+    let app = router
+        .clone()
+        .layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
+    let other_client = router.layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 2], 1234))));
 
     assert_eq!(
         request(&app, Method::GET, "/health", None, None).await.0,
@@ -247,6 +356,7 @@ async fn split_expense_and_repayment_through_the_api() {
     )
     .await;
     assert_eq!(isolated["balances"], json!([]));
+    verify_equal_splits(&app, &other_base, admin, outsider).await;
 
     let transfer = |amount| json!({"from_participant_id":alex, "to_participant_id":jamie, "currency":"CAD", "date":"2026-12-04", "amount":amount});
     created(&app, &transfers, shared, transfer("29.99")).await;
@@ -315,28 +425,18 @@ async fn split_expense_and_repayment_through_the_api() {
     );
     sign_in(&app, "administrator", "replacement test password").await;
 
-    for _ in 0..5 {
-        assert_eq!(
-            post(
-                &app,
-                "/api/auth/login",
-                None,
-                json!({"username":"unknown_user", "password":PASSWORD})
-            )
-            .await
-            .0,
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    exhaust_login_limit(&app, "unknown_user").await;
+    exhaust_login_limit(&app, "shared_user").await;
     assert_eq!(
         post(
-            &app,
+            &other_client,
             "/api/auth/login",
             None,
-            json!({"username":"unknown_user", "password":PASSWORD})
+            json!({"username":"shared_user", "password":"incorrect password"}),
         )
         .await
         .0,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::UNAUTHORIZED
     );
+    sign_in(&other_client, "shared_user", PASSWORD).await;
 }

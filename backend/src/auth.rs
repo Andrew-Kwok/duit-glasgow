@@ -1,4 +1,8 @@
-use std::str::FromStr;
+use std::{
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+    time::Duration,
+};
 
 use anyhow::{Result, bail, ensure};
 use argon2::{
@@ -10,8 +14,8 @@ use argon2::{
 };
 use axum::{
     Json,
-    extract::{FromRequestParts, State},
-    http::{StatusCode, header, request::Parts},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +27,8 @@ use crate::{AppState, error::ApiError};
 
 const MAX_PASSWORD_BYTES: usize = 1024;
 const LOGIN_LIMIT: i32 = 5;
+const ACCOUNT_RETRY_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const MAX_PASSWORD_CHECKS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
@@ -149,12 +155,18 @@ pub(crate) struct Session {
 
 pub(crate) async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(login): Json<Login>,
 ) -> Result<Json<Session>, ApiError> {
     let username = Username::parse(&login.username).map_err(|_| ApiError::Unauthorized)?;
     if login.password.len() > MAX_PASSWORD_BYTES {
         return Err(ApiError::Unauthorized);
     }
+    let password_check = state
+        .password_checks
+        .try_acquire_owned()
+        .map_err(|_| ApiError::LoginBusy)?;
 
     let credential = sqlx::query_as::<_, Credential>(
         "SELECT c.account_id, a.role, c.password_hash
@@ -165,29 +177,18 @@ pub(crate) async fn login(
     .fetch_optional(&state.pool)
     .await?;
 
-    let bucket = credential
+    let account_bucket = credential
         .as_ref()
         .map_or_else(|| "unknown".to_owned(), |row| row.account_id.to_string());
-    let attempts: i32 = sqlx::query_scalar(
-        "INSERT INTO auth.login_attempt AS attempt (bucket, started_at, attempts)
-         VALUES ($1, now(), 1)
-         ON CONFLICT (bucket) DO UPDATE SET
-            attempts = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
-                THEN 1 ELSE least(attempt.attempts + 1, $2 + 1) END,
-            started_at = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
-                THEN now() ELSE attempt.started_at END
-         RETURNING attempts",
-    )
-    .bind(&bucket)
-    .bind(LOGIN_LIMIT)
-    .fetch_one(&state.pool)
-    .await?;
-    if attempts > LOGIN_LIMIT {
+    let client_ip = client_ip(peer, &headers, state.trust_local_proxy);
+    let client_bucket = format!("client/{client_ip}/{account_bucket}");
+    if record_attempt(&state.pool, &client_bucket).await? > LOGIN_LIMIT {
         return Err(ApiError::TooManyAttempts);
     }
 
     let fallback = state.dummy_hash;
     let credential = tokio::task::spawn_blocking(move || {
+        let _password_check = password_check;
         let hash = credential
             .as_ref()
             .map_or(fallback.as_ref(), |row| row.password_hash.as_str());
@@ -206,8 +207,13 @@ pub(crate) async fn login(
     .map_err(|error| {
         tracing::error!(%error, "stored password hash verification failed");
         ApiError::Internal
-    })?
-    .ok_or(ApiError::Unauthorized)?;
+    })?;
+    let Some(credential) = credential else {
+        if record_attempt(&state.pool, &account_bucket).await? > LOGIN_LIMIT {
+            tokio::time::sleep(ACCOUNT_RETRY_DELAY).await;
+        }
+        return Err(ApiError::Unauthorized);
+    };
 
     let token = generate_token().map_err(|error| {
         tracing::error!(%error, "could not generate session token");
@@ -228,7 +234,7 @@ pub(crate) async fn login(
     .await?
     .ok_or(ApiError::Unauthorized)?;
     sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1")
-        .bind(bucket)
+        .bind(client_bucket)
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
@@ -237,6 +243,51 @@ pub(crate) async fn login(
         expires_at,
         role: credential.role,
     }))
+}
+
+pub(crate) fn client_ip(peer: SocketAddr, headers: &HeaderMap, trust_local_proxy: bool) -> IpAddr {
+    let peer_ip = peer.ip().to_canonical();
+    if trust_local_proxy && peer_ip.is_loopback() {
+        headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<IpAddr>().ok())
+            .map_or(peer_ip, |ip| ip.to_canonical())
+    } else {
+        peer_ip
+    }
+}
+
+async fn record_attempt(pool: &PgPool, bucket: &str) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO auth.login_attempt AS attempt (bucket, started_at, attempts)
+         VALUES ($1, now(), 1)
+         ON CONFLICT (bucket) DO UPDATE SET
+            attempts = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
+                THEN 1 ELSE least(attempt.attempts + 1, $2 + 1) END,
+            started_at = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
+                THEN now() ELSE attempt.started_at END
+         RETURNING attempts",
+    )
+    .bind(bucket)
+    .bind(LOGIN_LIMIT)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn prune_login_attempts(pool: PgPool) {
+    let mut interval = tokio::time::interval(Duration::from_secs(900));
+    loop {
+        interval.tick().await;
+        if let Err(error) = sqlx::query(
+            "DELETE FROM auth.login_attempt WHERE started_at <= now() - interval '15 minutes'",
+        )
+        .execute(&pool)
+        .await
+        {
+            tracing::warn!(%error, "could not delete expired login attempts");
+        }
+    }
 }
 
 pub(crate) async fn logout(
@@ -284,8 +335,9 @@ pub(crate) async fn set_password(
             .bind(account_id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1")
+        sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1 OR bucket LIKE $2")
             .bind(account_id.to_string())
+            .bind(format!("client/%/{account_id}"))
             .execute(&mut *transaction)
             .await?;
     } else {

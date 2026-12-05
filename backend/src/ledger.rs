@@ -16,9 +16,6 @@ use crate::{
     error::ApiError,
 };
 
-const SHARE_SCALE: u32 = 8;
-const SHARE_UNITS: i64 = 100_000_000;
-
 #[derive(FromRow, Serialize)]
 pub(crate) struct Group {
     id: Uuid,
@@ -73,10 +70,9 @@ impl TryFrom<NewItem> for ExpenseItem {
         if item.quantity <= 0 {
             return Err(ApiError::Invalid("Quantity must be positive"));
         }
-        let count = item.participant_ids.len();
-        if count == 0
-            || item.participant_ids.iter().collect::<HashSet<_>>().len() != count
-            || i64::try_from(count).map_or(true, |count| count > SHARE_UNITS)
+        if item.participant_ids.is_empty()
+            || item.participant_ids.iter().collect::<HashSet<_>>().len()
+                != item.participant_ids.len()
         {
             return Err(ApiError::Invalid(
                 "Choose distinct participants for each line item",
@@ -234,6 +230,12 @@ pub(crate) async fn add_expense(
 
     let mut transaction = state.pool.begin().await?;
     require_active_group(&mut transaction, group_id).await?;
+    let split_scale: i32 =
+        sqlx::query_scalar("SELECT minor_units FROM public.currency WHERE code = $1")
+            .bind(&input.currency)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(ApiError::Invalid("Select a supported currency"))?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO public.purchase (group_id, name, date, currency, paid_by, store)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
@@ -248,9 +250,23 @@ pub(crate) async fn add_expense(
     .await?;
 
     for item in items {
-        let detail_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO public.purchase_detail (group_id, purchase_id, item_name, quantity, price, tax_rate)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        sqlx::query(
+            "WITH detail AS (
+                INSERT INTO public.purchase_detail
+                    (group_id, purchase_id, item_name, quantity, price, tax_rate, split_scale)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                RETURNING id, round(total_price, split_scale) AS line_total,
+                    power(10::numeric, -split_scale) AS minor_unit
+             ), allocation AS (
+                SELECT id, minor_unit, div(line_total, minor_unit) AS total_units,
+                    cardinality($8::uuid[]) AS participant_count
+                FROM detail
+             )
+             INSERT INTO public.purchase_detail_share (group_id, purchase_detail_id, participant_id, share_amount)
+             SELECT $1, id, participant_id, minor_unit * (
+                 div(total_units, participant_count) + (position <= mod(total_units, participant_count))::integer
+             )
+             FROM allocation CROSS JOIN unnest($8::uuid[]) WITH ORDINALITY AS split(participant_id, position)",
         )
         .bind(group_id)
         .bind(id)
@@ -258,19 +274,8 @@ pub(crate) async fn add_expense(
         .bind(item.quantity)
         .bind(item.price)
         .bind(item.tax_rate)
-        .fetch_one(&mut *transaction)
-        .await?;
-
-        let rates = equal_rates(item.participant_ids.len())?;
-        sqlx::query(
-            "INSERT INTO public.purchase_detail_share (group_id, purchase_detail_id, participant_id, share_rate)
-             SELECT $1, $2, split.participant_id, split.share_rate
-             FROM unnest($3::uuid[], $4::numeric[]) AS split(participant_id, share_rate)",
-        )
-        .bind(group_id)
-        .bind(detail_id)
+        .bind(split_scale)
         .bind(item.participant_ids)
-        .bind(rates)
         .execute(&mut *transaction)
         .await?;
     }
@@ -396,22 +401,4 @@ fn decimal(value: &str) -> Result<BigDecimal, ApiError> {
     value
         .parse()
         .map_err(|_| ApiError::Invalid("Invalid amount"))
-}
-
-fn equal_rates(count: usize) -> Result<Vec<BigDecimal>, ApiError> {
-    let count =
-        i64::try_from(count).map_err(|_| ApiError::Invalid("Too many split participants"))?;
-    if !(1..=SHARE_UNITS).contains(&count) {
-        return Err(ApiError::Invalid("Choose participants for each line item"));
-    }
-    let base = SHARE_UNITS / count;
-    let remainder = SHARE_UNITS % count;
-    Ok((0..count)
-        .map(|index| {
-            BigDecimal::new(
-                (base + i64::from(index < remainder)).into(),
-                i64::from(SHARE_SCALE),
-            )
-        })
-        .collect())
 }
