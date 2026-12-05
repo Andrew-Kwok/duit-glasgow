@@ -613,16 +613,38 @@ async fn split_expense_and_repayment_through_the_api() {
 
     exhaust_login_limit(&app, "unknown_user").await;
     exhaust_login_limit(&app, "shared_user").await;
-    assert_eq!(
-        post(
-            &other_client,
-            "/api/auth/login",
-            None,
-            json!({"username":"shared_user", "password":"incorrect password"}),
-        )
+    let account_bucket: String = sqlx::query_scalar(
+        "SELECT account_id::text FROM auth.credential WHERE username = 'shared_user'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let scheduled = sqlx::query(
+        "UPDATE auth.login_attempt SET next_check_at = now() + interval '1 hour'
+         WHERE bucket = $1 AND next_check_at IS NOT NULL",
+    )
+    .bind(&account_bucket)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scheduled.rows_affected(), 1);
+    for _ in 0..5 {
+        assert_eq!(
+            post(
+                &other_client,
+                "/api/auth/login",
+                None,
+                json!({"username":"shared_user", "password":PASSWORD}),
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    sqlx::query("UPDATE auth.login_attempt SET next_check_at = now() WHERE bucket = $1")
+        .bind(&account_bucket)
+        .execute(&pool)
         .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
+        .unwrap();
     sign_in(&other_client, "shared_user", PASSWORD).await;
 }

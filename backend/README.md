@@ -31,7 +31,7 @@ Set `TRUST_LOCAL_PROXY=1` for this deployment. Configure the proxy to replace `X
 
 Send `username` and `password` as JSON to `POST /api/auth/login`. The response contains the session token, role, and expiration time.
 
-The sign-in limit applies to each client IP and account pair. Clients that share an IP also share this limit. Repeated failures across clients delay failed responses for that account.
+The sign-in limit applies to each client IP and account pair. Clients that share an IP also share this limit. After five checks for the same account, Axum accepts one check every two seconds across all clients. A successful sign-in clears the account count.
 
 Use the `Authorization: Bearer <token>` header for authenticated requests. Call `POST /api/auth/logout` to revoke the token.
 

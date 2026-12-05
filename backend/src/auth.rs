@@ -20,7 +20,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{AppState, error::ApiError};
@@ -177,11 +177,6 @@ pub(crate) async fn login(
     if login.password.len() > MAX_PASSWORD_BYTES {
         return Err(ApiError::Unauthorized);
     }
-    let password_check = state
-        .password_checks
-        .try_acquire_owned()
-        .map_err(|_| ApiError::LoginBusy)?;
-
     let credential = sqlx::query_as::<_, Credential>(
         "SELECT c.account_id, a.role, c.password_hash
          FROM auth.credential c JOIN public.app_account a ON a.id = c.account_id
@@ -196,9 +191,23 @@ pub(crate) async fn login(
         .map_or_else(|| "unknown".to_owned(), |row| row.account_id.to_string());
     let client_ip = client_ip(peer, &headers, state.trust_local_proxy);
     let client_bucket = format!("client/{client_ip}/{account_bucket}");
-    if record_attempt(&state.pool, &client_bucket).await? > LOGIN_LIMIT {
+    let mut admission = state.pool.begin().await?;
+    let client_attempts = record_attempt(&mut admission, &client_bucket, None).await?;
+    if client_attempts.is_none_or(|count| count > LOGIN_LIMIT) {
+        admission.commit().await?;
         return Err(ApiError::TooManyAttempts);
     }
+    if record_attempt(&mut admission, &account_bucket, Some(ACCOUNT_RETRY_DELAY))
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::AccountCoolingDown);
+    }
+    let password_check = state
+        .password_checks
+        .try_acquire_owned()
+        .map_err(|_| ApiError::LoginBusy)?;
+    admission.commit().await?;
 
     let fallback = state.dummy_hash;
     let credential = tokio::task::spawn_blocking(move || {
@@ -223,9 +232,6 @@ pub(crate) async fn login(
         ApiError::Internal
     })?;
     let Some(credential) = credential else {
-        if record_attempt(&state.pool, &account_bucket).await? > LOGIN_LIMIT {
-            tokio::time::sleep(ACCOUNT_RETRY_DELAY).await;
-        }
         return Err(ApiError::Unauthorized);
     };
 
@@ -251,6 +257,10 @@ pub(crate) async fn login(
         .bind(client_bucket)
         .execute(&mut *transaction)
         .await?;
+    sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1")
+        .bind(account_bucket)
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     Ok(Json(Session {
         token,
@@ -272,7 +282,11 @@ pub(crate) fn client_ip(peer: SocketAddr, headers: &HeaderMap, trust_local_proxy
     }
 }
 
-async fn record_attempt(pool: &PgPool, bucket: &str) -> Result<i32, sqlx::Error> {
+async fn record_attempt(
+    transaction: &mut Transaction<'_, Postgres>,
+    bucket: &str,
+    retry_delay: Option<Duration>,
+) -> Result<Option<i32>, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO auth.login_attempt AS attempt (bucket, started_at, attempts)
          VALUES ($1, now(), 1)
@@ -280,12 +294,19 @@ async fn record_attempt(pool: &PgPool, bucket: &str) -> Result<i32, sqlx::Error>
             attempts = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
                 THEN 1 ELSE least(attempt.attempts + 1, $2 + 1) END,
             started_at = CASE WHEN attempt.started_at <= now() - interval '15 minutes'
-                THEN now() ELSE attempt.started_at END
+                THEN now() ELSE attempt.started_at END,
+            next_check_at = CASE
+                WHEN attempt.started_at > now() - interval '15 minutes' AND attempt.attempts >= $2 - 1
+                THEN now() + make_interval(secs => $3)
+                ELSE NULL END
+         WHERE attempt.started_at <= now() - interval '15 minutes'
+            OR attempt.next_check_at IS NULL OR attempt.next_check_at <= now()
          RETURNING attempts",
     )
     .bind(bucket)
     .bind(LOGIN_LIMIT)
-    .fetch_one(pool)
+    .bind(retry_delay.map(|delay| delay.as_secs_f64()))
+    .fetch_optional(&mut **transaction)
     .await
 }
 
@@ -349,9 +370,12 @@ pub(crate) async fn set_password(
             .bind(account_id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1 OR bucket LIKE $2")
-            .bind(account_id.to_string())
+        sqlx::query("DELETE FROM auth.login_attempt WHERE bucket LIKE $1")
             .bind(format!("client/%/{account_id}"))
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM auth.login_attempt WHERE bucket = $1")
+            .bind(account_id.to_string())
             .execute(&mut *transaction)
             .await?;
     } else {

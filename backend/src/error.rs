@@ -14,6 +14,7 @@ pub(crate) enum ApiError {
     Archived,
     RequiresArchive,
     TooManyAttempts,
+    AccountCoolingDown,
     LoginBusy,
     Internal,
 }
@@ -33,6 +34,10 @@ impl IntoResponse for ApiError {
             Self::Archived => (StatusCode::CONFLICT, "Archived groups are read-only"),
             Self::RequiresArchive => (StatusCode::CONFLICT, "Archive the group before deleting it"),
             Self::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "Try again in a few minutes"),
+            Self::AccountCoolingDown => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Try signing in again in a few seconds",
+            ),
             Self::LoginBusy => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Try signing in again shortly",
