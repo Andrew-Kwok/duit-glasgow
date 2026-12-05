@@ -701,6 +701,29 @@ input[type="checkbox"] {
     radial-gradient(ellipse at 50% 20%, #d6eddf 0%, transparent 65%),
     var(--canvas);
 }
+.sign-in-page {
+  position: relative;
+  isolation: isolate;
+  justify-items: end;
+  padding-inline: clamp(22px, 5vw, 90px);
+  background: var(--deep);
+}
+.sign-in-backdrop {
+  position: absolute;
+  z-index: -1;
+  inset: 0 26% 0 0;
+  pointer-events: none;
+}
+.sign-in-backdrop img {
+  object-fit: cover;
+  object-position: center 28%;
+}
+.sign-in-backdrop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, #10251c16 56%, var(--deep));
+}
 .login-panel,
 .error-page {
   width: min(100%, 411px);
@@ -720,6 +743,20 @@ input[type="checkbox"] {
 }
 .error-page .button {
   margin-top: 16px;
+}
+
+@media (max-width: 900px) {
+  .sign-in-page {
+    justify-items: center;
+    padding-top: clamp(275px, 72vw, 500px);
+  }
+  .sign-in-backdrop {
+    inset: 0 0 auto;
+    height: clamp(370px, 100vw, 680px);
+  }
+  .sign-in-backdrop::after {
+    background: linear-gradient(180deg, #10251c16 48%, var(--deep));
+  }
 }
 
 @media (max-width: 760px) {
