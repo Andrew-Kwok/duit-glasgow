@@ -56,13 +56,16 @@ pub(crate) enum Permission {
     WriteTransactions,
     CreateGroup,
     ManageParticipants,
+    ManageGroups,
 }
 
 impl Role {
     fn allows(self, permission: Permission) -> bool {
         match permission {
             Permission::ReadLedger | Permission::WriteTransactions => true,
-            Permission::CreateGroup | Permission::ManageParticipants => self == Self::Admin,
+            Permission::CreateGroup | Permission::ManageParticipants | Permission::ManageGroups => {
+                self == Self::Admin
+            }
         }
     }
 }
@@ -151,6 +154,17 @@ pub(crate) struct Session {
     token: String,
     expires_at: DateTime<Utc>,
     role: Role,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CurrentSession {
+    role: Role,
+}
+
+pub(crate) async fn current_session(identity: Identity) -> Json<CurrentSession> {
+    Json(CurrentSession {
+        role: identity.role,
+    })
 }
 
 pub(crate) async fn login(

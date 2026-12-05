@@ -51,6 +51,7 @@ fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/session", get(auth::current_session))
         .route(
             "/api/groups",
             get(ledger::list_groups).post(ledger::create_group),
@@ -61,8 +62,36 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/groups/{group_id}/expenses", post(ledger::add_expense))
         .route(
+            "/api/groups/{group_id}/expenses/{transaction_id}",
+            get(ledger::expense_details).delete(ledger::delete_expense),
+        )
+        .route(
             "/api/groups/{group_id}/transfers",
             post(ledger::add_transfer),
+        )
+        .route(
+            "/api/groups/{group_id}/transfers/{transaction_id}",
+            axum::routing::delete(ledger::delete_transfer),
+        )
+        .route(
+            "/api/groups/{group_id}",
+            axum::routing::delete(ledger::delete_group),
+        )
+        .route(
+            "/api/groups/{group_id}/archive",
+            post(ledger::archive_group).delete(ledger::unarchive_group),
+        )
+        .route(
+            "/api/groups/{group_id}/transactions",
+            get(ledger::group_transactions),
+        )
+        .route(
+            "/api/groups/{group_id}/spending",
+            get(ledger::group_spending),
+        )
+        .route(
+            "/api/groups/{group_id}/currency-preferences",
+            get(ledger::currency_preferences),
         )
         .route(
             "/api/groups/{group_id}/balances",

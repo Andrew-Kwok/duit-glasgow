@@ -12,6 +12,7 @@ pub(crate) enum ApiError {
     Forbidden,
     NotFound,
     Archived,
+    RequiresArchive,
     TooManyAttempts,
     LoginBusy,
     Internal,
@@ -28,8 +29,9 @@ impl IntoResponse for ApiError {
             Self::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Invalid credentials or session"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "Permission denied"),
-            Self::NotFound => (StatusCode::NOT_FOUND, "Group not found"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "Record not found"),
             Self::Archived => (StatusCode::CONFLICT, "Archived groups are read-only"),
+            Self::RequiresArchive => (StatusCode::CONFLICT, "Archive the group before deleting it"),
             Self::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "Try again in a few minutes"),
             Self::LoginBusy => (
                 StatusCode::SERVICE_UNAVAILABLE,

@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use std::net::{IpAddr, SocketAddr};
 use tower::ServiceExt;
-use uuid::Uuid;
 
 use super::{AppState, MIGRATOR, connect_pool, parse_bind_address, router};
 use crate::auth::{Role, Username, client_ip, set_password};
@@ -157,6 +156,36 @@ async fn verify_equal_splits(app: &Router, base: &str, admin: &str, payer: &str)
     .await;
     assert_eq!(cents["total_amount"], "0.01000000");
 
+    let (status, details) = request(
+        app,
+        Method::GET,
+        &format!("{expenses}/{}", field(&cents, "id")),
+        Some(admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(details[0]["total"], cents["total_amount"]);
+
+    let (status, spending) = request(
+        app,
+        Method::GET,
+        &format!("{base}/spending"),
+        Some(admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        spending
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["participant_id"] == participants[0]
+                && row["currency"] == "CAD"
+                && row["amount"] == "0.01000000")
+    );
+
     let (status, body) = request(app, Method::GET, &balances, Some(admin), None).await;
     assert_eq!(status, StatusCode::OK);
     let balances = body["balances"].as_array().unwrap();
@@ -241,6 +270,10 @@ async fn split_expense_and_repayment_through_the_api() {
     let shared = field(&shared_session, "token");
     assert_eq!(admin_session["role"], "admin");
     assert_eq!(shared_session["role"], "user");
+    assert_eq!(
+        request(&app, Method::GET, "/api/auth/session", Some(shared), None).await,
+        (StatusCode::OK, json!({"role":"user"}))
+    );
     assert_eq!(
         post(
             &app,
@@ -366,19 +399,99 @@ async fn split_expense_and_repayment_through_the_api() {
             .1["all_settled"],
         false
     );
-    created(&app, &transfers, shared, transfer("0.01")).await;
-    assert_eq!(
-        request(&app, Method::GET, &balances, Some(shared), None)
-            .await
-            .1["all_settled"],
-        true
+    let mut converted = transfer("0.01");
+    converted["sent_amount"] = json!("6");
+    converted["sent_currency"] = json!("JPY");
+    let converted = created(&app, &transfers, shared, converted).await;
+    let converted_path = format!("{transfers}/{}", field(&converted, "id"));
+    let (_, settled) = request(&app, Method::GET, &balances, Some(shared), None).await;
+    assert_eq!(settled["all_settled"], true);
+    assert!(
+        settled["balances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["currency"] == "CAD")
     );
-    let group_id = Uuid::parse_str(field(&group, "id")).unwrap();
-    sqlx::query("UPDATE public.expense_group SET archived_at = now() WHERE id = $1")
-        .bind(group_id)
-        .execute(&pool)
+    let (_, spending) = request(
+        &app,
+        Method::GET,
+        &format!("{base}/spending"),
+        Some(shared),
+        None,
+    )
+    .await;
+    assert_eq!(spending.as_array().unwrap().len(), 2);
+    assert!(
+        spending
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["amount"] == "30.00000000")
+    );
+    let feed = format!("{base}/transactions?kind=transfer&limit=1");
+    let (_, first) = request(&app, Method::GET, &feed, Some(shared), None).await;
+    assert_eq!(first["transactions"].as_array().unwrap().len(), 1);
+    assert_eq!(first["transactions"][0]["sent_currency"], "JPY");
+    assert_eq!(first["has_next"], true);
+    let (_, second) = request(
+        &app,
+        Method::GET,
+        &format!("{feed}&page=2"),
+        Some(shared),
+        None,
+    )
+    .await;
+    assert_eq!(second["transactions"][0]["sent_currency"], Value::Null);
+    assert_eq!(second["has_next"], false);
+    let (_, preferences) = request(
+        &app,
+        Method::GET,
+        &format!("{base}/currency-preferences"),
+        Some(shared),
+        None,
+    )
+    .await;
+    assert_eq!(
+        preferences,
+        json!({"expense":["CAD"],"transfer":["JPY","CAD"]})
+    );
+    let (_, detail) = request(
+        &app,
+        Method::GET,
+        &format!("{expenses}/{}", field(&saved, "id")),
+        Some(shared),
+        None,
+    )
+    .await;
+    assert_eq!(detail[0]["participants"], json!(["Alex", "Jamie"]));
+
+    let archive = format!("{base}/archive");
+    let confirmation = json!({"name":"Dinner club"});
+    assert_eq!(
+        request(
+            &app,
+            Method::DELETE,
+            &base,
+            Some(admin),
+            Some(confirmation.clone())
+        )
         .await
-        .unwrap();
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        request(&app, Method::POST, &archive, Some(shared), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, Method::POST, &archive, Some(admin), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(
         post(
             &app,
@@ -394,6 +507,79 @@ async fn split_expense_and_repayment_through_the_api() {
         request(&app, Method::GET, &balances, Some(shared), None)
             .await
             .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, Method::DELETE, &converted_path, Some(shared), None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        request(&app, Method::DELETE, &archive, Some(admin), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, Method::DELETE, &converted_path, Some(shared), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, Method::GET, &balances, Some(shared), None)
+            .await
+            .1["all_settled"],
+        false
+    );
+    request(&app, Method::POST, &archive, Some(admin), None).await;
+    assert_eq!(
+        request(
+            &app,
+            Method::DELETE,
+            &base,
+            Some(shared),
+            Some(confirmation.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &app,
+            Method::DELETE,
+            &base,
+            Some(admin),
+            Some(json!({"name":"Wrong group"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&app, Method::DELETE, &base, Some(admin), Some(confirmation))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, Method::GET, &balances, Some(shared), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            &format!("{other_base}/balances"),
+            Some(admin),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -110,6 +110,8 @@ pub(crate) struct NewTransfer {
     currency: String,
     amount: String,
     notes: Option<String>,
+    sent_amount: Option<String>,
+    sent_currency: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -305,11 +307,27 @@ pub(crate) async fn add_transfer(
     if input.from_participant_id == input.to_participant_id {
         return Err(ApiError::Invalid("Choose a different sender and recipient"));
     }
+    let sent_amount = match (&input.sent_amount, &input.sent_currency) {
+        (None, None) => None,
+        (Some(sent), Some(currency)) if currency != &input.currency => {
+            let sent = decimal(sent)?;
+            if sent == 0 {
+                return Err(ApiError::Invalid("Amount sent must be positive"));
+            }
+            Some(sent)
+        }
+        _ => {
+            return Err(ApiError::Invalid(
+                "Choose two different currencies for a converted transfer",
+            ));
+        }
+    };
     let mut transaction = state.pool.begin().await?;
     require_active_group(&mut transaction, group_id).await?;
     let id = sqlx::query_scalar(
-        "INSERT INTO public.payment (group_id, from_participant_id, to_participant_id, date, currency, amount, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        "INSERT INTO public.payment (group_id, from_participant_id, to_participant_id, date, currency, amount, notes,
+                                     sent_amount, sent_currency)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
     .bind(group_id)
     .bind(input.from_participant_id)
@@ -318,6 +336,8 @@ pub(crate) async fn add_transfer(
     .bind(input.currency)
     .bind(amount)
     .bind(input.notes)
+    .bind(sent_amount)
+    .bind(input.sent_currency)
     .fetch_one(&mut *transaction)
     .await?;
     transaction.commit().await?;
@@ -343,6 +363,322 @@ pub(crate) async fn group_balances(
         all_settled,
         balances,
     }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum TransactionKind {
+    #[default]
+    All,
+    Expense,
+    Transfer,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TransactionQuery {
+    #[serde(default)]
+    kind: TransactionKind,
+    page: Option<u32>,
+    limit: Option<u32>,
+}
+
+#[derive(FromRow, Serialize)]
+struct Activity {
+    id: Uuid,
+    kind: String,
+    name: String,
+    date: NaiveDate,
+    currency: String,
+    amount: String,
+    sent_amount: Option<String>,
+    sent_currency: Option<String>,
+    sender: String,
+    recipient: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TransactionPage {
+    transactions: Vec<Activity>,
+    has_next: bool,
+}
+
+pub(crate) async fn group_transactions(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+    Query(query): Query<TransactionQuery>,
+) -> Result<Json<TransactionPage>, ApiError> {
+    identity.require(Permission::ReadLedger)?;
+    require_group(&state.pool, group_id).await?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 20);
+    let offset = i64::from(query.page.unwrap_or(1).saturating_sub(1)) * i64::from(limit);
+    let kind = match query.kind {
+        TransactionKind::All => None,
+        TransactionKind::Expense => Some("expense"),
+        TransactionKind::Transfer => Some("transfer"),
+    };
+    let mut transactions = sqlx::query_as(
+        "SELECT id, kind, name, date, currency, amount, sent_amount, sent_currency, sender, recipient, note
+         FROM (
+             SELECT p.id, 'expense' AS kind, p.name, p.date, p.currency, t.total_amount::text AS amount,
+                    NULL::text AS sent_amount, NULL::text AS sent_currency, payer.name AS sender,
+                    NULL::text AS recipient, p.store AS note, p.created_at
+             FROM public.purchase p
+             JOIN public.purchase_total t ON (t.group_id, t.purchase_id) = (p.group_id, p.id)
+             JOIN public.participant payer ON (payer.group_id, payer.id) = (p.group_id, p.paid_by)
+             WHERE p.group_id = $1 AND ($2::text IS NULL OR $2 = 'expense')
+             UNION ALL
+             SELECT p.id, 'transfer', 'Transfer', p.date, p.currency, p.amount::text,
+                    p.sent_amount::text, p.sent_currency, sender.name, recipient.name, p.notes, p.created_at
+             FROM public.payment p
+             JOIN public.participant sender ON (sender.group_id, sender.id) = (p.group_id, p.from_participant_id)
+             JOIN public.participant recipient ON (recipient.group_id, recipient.id) = (p.group_id, p.to_participant_id)
+             WHERE p.group_id = $1 AND ($2::text IS NULL OR $2 = 'transfer')
+         ) AS activity
+         ORDER BY date DESC, created_at DESC, kind, id
+         LIMIT $3 OFFSET $4",
+    )
+    .bind(group_id)
+    .bind(kind)
+    .bind(i64::from(limit + 1))
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+    let has_next = transactions.len() > limit as usize;
+    transactions.truncate(limit as usize);
+    Ok(Json(TransactionPage {
+        transactions,
+        has_next,
+    }))
+}
+
+#[derive(FromRow, Serialize)]
+pub(crate) struct ExpenseDetail {
+    id: Uuid,
+    item_name: String,
+    quantity: i32,
+    price: String,
+    tax_rate: String,
+    total: String,
+    participants: Vec<String>,
+}
+
+pub(crate) async fn expense_details(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((group_id, transaction_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<ExpenseDetail>>, ApiError> {
+    identity.require(Permission::ReadLedger)?;
+    let details = sqlx::query_as(
+        "SELECT d.id, d.item_name, d.quantity, d.price::text,
+                d.tax_rate::text,
+                round(coalesce(round(d.total_price, d.split_scale), d.total_price), 8)::text AS total,
+                array(SELECT p.name FROM public.purchase_detail_share s
+                      JOIN public.participant p ON (p.group_id, p.id) = (s.group_id, s.participant_id)
+                      WHERE (s.group_id, s.purchase_detail_id) = (d.group_id, d.id)
+                      ORDER BY p.name, p.id) AS participants
+         FROM public.purchase_detail d
+         WHERE d.group_id = $1 AND d.purchase_id = $2
+         ORDER BY d.created_at, d.id",
+    )
+    .bind(group_id)
+    .bind(transaction_id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(details))
+}
+
+#[derive(FromRow, Serialize)]
+pub(crate) struct Spending {
+    participant_id: Uuid,
+    currency: String,
+    amount: String,
+}
+
+pub(crate) async fn group_spending(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+) -> Result<Json<Vec<Spending>>, ApiError> {
+    identity.require(Permission::ReadLedger)?;
+    require_group(&state.pool, group_id).await?;
+    let spending = sqlx::query_as(
+        "SELECT s.participant_id, p.currency,
+                round(sum(coalesce(s.share_amount, d.total_price * s.share_rate)), 8)::text AS amount
+         FROM public.purchase_detail_share s
+         JOIN public.purchase_detail d ON (d.group_id, d.id) = (s.group_id, s.purchase_detail_id)
+         JOIN public.purchase p ON (p.group_id, p.id) = (d.group_id, d.purchase_id)
+         WHERE s.group_id = $1 GROUP BY s.participant_id, p.currency ORDER BY p.currency",
+    )
+    .bind(group_id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(spending))
+}
+
+#[derive(FromRow, Serialize)]
+pub(crate) struct CurrencyPreferences {
+    expense: Vec<String>,
+    transfer: Vec<String>,
+}
+
+pub(crate) async fn currency_preferences(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+) -> Result<Json<CurrencyPreferences>, ApiError> {
+    identity.require(Permission::ReadLedger)?;
+    require_group(&state.pool, group_id).await?;
+    let preferences = sqlx::query_as(
+        "WITH recent_expenses AS (
+             SELECT currency, row_number() OVER (ORDER BY created_at DESC, id DESC) AS recency
+             FROM public.purchase WHERE group_id = $1
+             ORDER BY created_at DESC, id DESC LIMIT 5
+         ), recent_transfers AS (
+             SELECT coalesce(sent_currency, currency) AS currency,
+                    row_number() OVER (ORDER BY created_at DESC, id DESC) AS recency
+             FROM public.payment WHERE group_id = $1 ORDER BY created_at DESC, id DESC LIMIT 5
+         )
+         SELECT array(SELECT currency FROM recent_expenses GROUP BY currency
+                      ORDER BY count(*) DESC, min(recency)) AS expense,
+                array(SELECT currency FROM recent_transfers GROUP BY currency
+                      ORDER BY count(*) DESC, min(recency)) AS transfer",
+    )
+    .bind(group_id)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(preferences))
+}
+
+pub(crate) async fn delete_expense(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((group_id, transaction_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    delete_transaction(
+        state,
+        identity,
+        group_id,
+        transaction_id,
+        "DELETE FROM public.purchase WHERE group_id = $1 AND id = $2",
+    )
+    .await
+}
+
+pub(crate) async fn delete_transfer(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((group_id, transaction_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    delete_transaction(
+        state,
+        identity,
+        group_id,
+        transaction_id,
+        "DELETE FROM public.payment WHERE group_id = $1 AND id = $2",
+    )
+    .await
+}
+
+async fn delete_transaction(
+    state: AppState,
+    identity: Identity,
+    group_id: Uuid,
+    transaction_id: Uuid,
+    query: &str,
+) -> Result<StatusCode, ApiError> {
+    identity.require(Permission::WriteTransactions)?;
+    let mut transaction = state.pool.begin().await?;
+    require_active_group(&mut transaction, group_id).await?;
+    let deleted = sqlx::query(query)
+        .bind(group_id)
+        .bind(transaction_id)
+        .execute(&mut *transaction)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    transaction.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn archive_group(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    set_archive(state, identity, group_id, true).await
+}
+
+pub(crate) async fn unarchive_group(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    set_archive(state, identity, group_id, false).await
+}
+
+async fn set_archive(
+    state: AppState,
+    identity: Identity,
+    group_id: Uuid,
+    archived: bool,
+) -> Result<StatusCode, ApiError> {
+    identity.require(Permission::ManageGroups)?;
+    let update = sqlx::query(
+        "UPDATE public.expense_group
+         SET archived_at = CASE WHEN $2 THEN coalesce(archived_at, now()) ELSE NULL END
+         WHERE id = $1",
+    )
+    .bind(group_id)
+    .bind(archived)
+    .execute(&state.pool)
+    .await?;
+    if update.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn delete_group(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(group_id): Path<Uuid>,
+    Json(confirmation): Json<NamedResource>,
+) -> Result<StatusCode, ApiError> {
+    identity.require(Permission::ManageGroups)?;
+    let mut transaction = state.pool.begin().await?;
+    let (name, archived) = sqlx::query_as::<_, (String, bool)>(
+        "SELECT name, archived_at IS NOT NULL FROM public.expense_group WHERE id = $1 FOR UPDATE",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    if !archived {
+        return Err(ApiError::RequiresArchive);
+    }
+    if name != confirmation.name {
+        return Err(ApiError::Invalid("Enter the exact group name"));
+    }
+    sqlx::query("UPDATE public.expense_group SET archived_at = NULL WHERE id = $1")
+        .bind(group_id)
+        .execute(&mut *transaction)
+        .await?;
+    for query in [
+        "DELETE FROM public.payment WHERE group_id = $1",
+        "DELETE FROM public.purchase WHERE group_id = $1",
+        "DELETE FROM public.participant WHERE group_id = $1",
+        "DELETE FROM public.expense_group WHERE id = $1",
+    ] {
+        sqlx::query(query)
+            .bind(group_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn require_group(pool: &PgPool, group_id: Uuid) -> Result<(), ApiError> {

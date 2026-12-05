@@ -40,16 +40,28 @@ Use the `Authorization: Bearer <token>` header for authenticated requests. Call 
 | Method and path | Action |
 | --- | --- |
 | `GET /health` | Check the database connection |
+| `GET /api/auth/session` | Read the current session role |
 | `GET /api/currencies` | List the configured currency codes |
 | `GET /api/groups` | List groups and their settlement status |
 | `POST /api/groups` | Create a group with a `name` (Admin only) |
+| `POST /api/groups/{group_id}/archive` | Archive a group (Admin only) |
+| `DELETE /api/groups/{group_id}/archive` | Unarchive a group (Admin only) |
+| `DELETE /api/groups/{group_id}` | Delete an archived group (Admin only) |
 | `GET /api/groups/{group_id}/participants` | List the group's participants |
 | `POST /api/groups/{group_id}/participants` | Add a participant with a `name` (Admin only) |
 | `POST /api/groups/{group_id}/expenses` | Record an expense and its item splits |
-| `POST /api/groups/{group_id}/transfers` | Record a same-currency transfer |
+| `GET /api/groups/{group_id}/expenses/{id}` | Read the expense items and split participants |
+| `DELETE /api/groups/{group_id}/expenses/{id}` | Delete an expense and its items |
+| `POST /api/groups/{group_id}/transfers` | Record a transfer |
+| `DELETE /api/groups/{group_id}/transfers/{id}` | Delete a transfer |
+| `GET /api/groups/{group_id}/transactions` | List the group transactions |
 | `GET /api/groups/{group_id}/balances` | Read balances by participant and currency |
+| `GET /api/groups/{group_id}/spending` | Read spending by participant and currency |
+| `GET /api/groups/{group_id}/currency-preferences` | Rank currencies from the last five transactions of each type |
 
-Both roles can record expenses and transfers in active groups. Archived groups allow read access. The API returns balances as decimal strings.
+Both roles can record expenses and transfers in active groups. Both roles can delete those transactions. Archived groups allow read access. The API returns balances as decimal strings.
+
+To delete an archived group, send its exact `name` as JSON.
 
 ### Expenses
 
@@ -69,7 +81,13 @@ Axum rounds each line total to the currency's minor unit. It divides that total 
 
 ### Transfers
 
-Set `from_participant_id` to the sender ID. Set `to_participant_id` to the recipient ID. Send the ISO `date` and `currency`. Use a decimal string for `amount`. Include `notes` if necessary.
+Set `from_participant_id` to the sender ID. Set `to_participant_id` to the recipient ID. Send the ISO `date`. Set `currency` to the settlement currency. Use a decimal string for the settlement `amount`. Include `notes` if necessary.
+
+For a transfer between currencies, send the two additional fields. Use `sent_currency` for the currency sent. Use a decimal string for `sent_amount`. The API uses the settlement amount to calculate balances.
+
+### Transaction pages
+
+Use `kind=expense` to list expenses. Use `kind=transfer` to list transfers. The default `kind=all` lists both types. Set `page` to the page number. The first page is page 1. Use `limit` to set the page size. The default and maximum page size is 20.
 
 ## Test
 
